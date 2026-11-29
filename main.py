@@ -1,420 +1,516 @@
-"""Vibration trend classification and onset estimation.
+"""Vibration series classifier: label the trend and locate its onset.
 
-Reads one irregularly sampled vibration series per .in file and writes the
-label plus onset time per .out file (see main() for the I/O contract).
-
-Method, in outline:
-  1. Split inactive (floor) readings from active ones at the largest log gap
-     below the overall median; drop isolated sensor glitches (>3x or <1/3 of
-     the neighbouring active median).
-  2. Apply the insufficient-data rules on the active readings.
-  3. Look for a spike first: a multi-reading, multi-day elevation that
-     recovers toward the earlier baseline (a strict main scan on a
-     7-reading median, plus a stricter fallback on a 3-reading median for
-     short spikes a wide median would hide).
-  4. Otherwise fit a two-level step and a flat-plus-linear rise on the
-     log-smoothed series. A step needs a significant level shift confirmed
-     at a 15-reading scale and must not be a recurring operating level.
-     A rise needs the rise model to beat the step model by a clear margin
-     per reading. Onsets come from the fitted split (steps) or the median
-     of the log/linear kink times (rises).
-  5. If nothing changed, apply the tail rule for a departure only at the
-     very end; otherwise no_change.
+Approach: split off inactive (floor) readings, drop one-off glitches, then
+test in order for a spike that recovers, a step, or a sustained rise. A
+change is only reported when enough clean readings bracket the onset, so a
+late, thin tail of elevated readings is reported as insufficient data.
 
 Standard library only; deterministic (no randomness, no wall-clock, no
 network); every step is a plain function of the input arrays.
 """
+
+import bisect
 import json
 import math
 import os
+import statistics as stats
 import sys
-import bisect
-import statistics as st
 
-def med(a):
-    return st.median(a)
+LABELS = {
+    "sustained_rise",
+    "step_stable",
+    "spike_recovery",
+    "no_change",
+    "insufficient_data",
+}
 
-def floor_split(vs):
-    n = len(vs)
-    if n == 0:
-        return [False] * n
-    logs = sorted(math.log10(v) for v in vs)
-    medv = med(vs)
-    best_gap, best_j = 0.0, -1
-    for j in range(n - 1):
-        if 10 ** logs[j + 1] >= medv:
+
+def median_of(values):
+    return stats.median(values)
+
+
+def split_floor(values):
+    """Mark each reading active or floor.
+
+    Find the widest gap in log10 space below the overall median. It only
+    counts as a floor split when the gap is at least 0.15 dex and the lower
+    group's median is tiny in absolute terms (<= 0.25) or relative to the
+    upper group (<= 8% of it). Otherwise every reading is active.
+    """
+    count = len(values)
+    if count == 0:
+        return [False] * count
+    log_vals = sorted(math.log10(v) for v in values)
+    overall = median_of(values)
+    widest, cut = 0.0, -1
+    for j in range(count - 1):
+        if 10 ** log_vals[j + 1] >= overall:
             continue
-        g = logs[j + 1] - logs[j]
-        if g > best_gap:
-            best_gap, best_j = g, j
-    if best_j < 0 or best_gap < 0.15:
-        return [True] * n
-    lo = [10 ** x for x in logs[:best_j + 1]]
-    hi = [10 ** x for x in logs[best_j + 1:]]
-    floormed, himed = med(lo), med(hi)
-    if floormed <= 0.25 or floormed <= 0.08 * himed:
-        thr = 10 ** logs[best_j + 1]
-        return [v >= thr for v in vs]
-    return [True] * n
+        gap = log_vals[j + 1] - log_vals[j]
+        if gap > widest:
+            widest, cut = gap, j
+    if cut < 0 or widest < 0.15:
+        return [True] * count
+    low_group = [10 ** x for x in log_vals[:cut + 1]]
+    high_group = [10 ** x for x in log_vals[cut + 1:]]
+    low_med, high_med = median_of(low_group), median_of(high_group)
+    if low_med <= 0.25 or low_med <= 0.08 * high_med:
+        edge = 10 ** log_vals[cut + 1]
+        return [v >= edge for v in values]
+    return [True] * count
 
-def glitch_mask(vs, active):
-    idx = [i for i in range(len(vs)) if active[i]]
-    gl = [False] * len(vs)
-    for p, i in enumerate(idx):
-        nb = [vs[idx[q]] for q in (p - 2, p - 1, p + 1, p + 2) if 0 <= q < len(idx)]
-        if len(nb) < 2:
+
+def mark_glitches(values, active):
+    """Flag a reading that sits far from its active neighbours.
+
+    A reading is a glitch when it is more than 3x, or less than a third of,
+    the median of up to four neighbouring active readings.
+    """
+    live = [i for i in range(len(values)) if active[i]]
+    bad = [False] * len(values)
+    for pos, i in enumerate(live):
+        near = [
+            values[live[q]]
+            for q in (pos - 2, pos - 1, pos + 1, pos + 2)
+            if 0 <= q < len(live)
+        ]
+        if len(near) < 2:
             continue
-        m = med(nb)
-        if vs[i] > 3 * m or vs[i] < m / 3:
-            gl[i] = True
-    return gl
+        centre = median_of(near)
+        if values[i] > 3 * centre or values[i] < centre / 3:
+            bad[i] = True
+    return bad
 
-def rolling_median(xs, w=7):
-    n = len(xs)
-    h = w // 2
+
+def smooth_median(series, width=7):
+    """Centre-weighted rolling median; edges use the window that exists."""
+    total = len(series)
+    half = width // 2
     out = []
-    for i in range(n):
-        lo = max(0, i - h)
-        hi = min(n, i + h + 1)
-        out.append(med(xs[lo:hi]))
+    for i in range(total):
+        start = max(0, i - half)
+        stop = min(total, i + half + 1)
+        out.append(median_of(series[start:stop]))
     return out
 
-def decimate(ct, xs, cap=500):
-    n = len(xs)
-    if n <= cap:
-        return ct, xs
-    step = n / cap
-    idx = [min(n - 1, int(i * step)) for i in range(cap)]
-    return [ct[i] for i in idx], [xs[i] for i in idx]
 
-def step_fit(ct, sm):
-    n = len(sm)
-    base = sum(abs(x - med(sm)) for x in sm)
+def thin_series(times, series, cap=500):
+    """Evenly thin a long series to at most cap points (keeps the ends)."""
+    total = len(series)
+    if total <= cap:
+        return times, series
+    stride = total / cap
+    picks = [min(total - 1, int(i * stride)) for i in range(cap)]
+    return [times[i] for i in picks], [series[i] for i in picks]
+
+
+def fit_step(times, series):
+    """Best two-level split by L1 improvement over a single median.
+
+    Returns (split index, pre median, post median, improvement) or None.
+    The split needs at least 5 points on each side.
+    """
+    total = len(series)
+    baseline = sum(abs(x - median_of(series)) for x in series)
     best = None
-    for k in range(5, n - 4):
-        pre, post = sm[:k], sm[k:]
-        pm, qm = med(pre), med(post)
-        imp = base - (sum(abs(x - pm) for x in pre) + sum(abs(x - qm) for x in post))
-        if best is None or imp > best[3]:
-            best = (k, pm, qm, imp)
+    for k in range(5, total - 4):
+        early, late = series[:k], series[k:]
+        early_med, late_med = median_of(early), median_of(late)
+        gain = baseline - (
+            sum(abs(x - early_med) for x in early)
+            + sum(abs(x - late_med) for x in late)
+        )
+        if best is None or gain > best[3]:
+            best = (k, early_med, late_med, gain)
     return best
 
-def rise_fit(ct, sm):
-    n = len(sm)
-    base = sum(abs(x - med(sm)) for x in sm)
+
+def fit_rise_log(times, series):
+    """Best flat-then-linear-rising fit in log space, by L1 improvement.
+
+    Returns (split index, pre median, slope, improvement, intercept,
+    split time) or None.
+    """
+    total = len(series)
+    baseline = sum(abs(x - median_of(series)) for x in series)
     best = None
-    for k in range(5, n - 4):
-        pre = sm[:k]
-        pm = med(pre)
-        xs_ = ct[k:]; ys_ = sm[k:]
-        m = len(xs_)
-        mx = sum(xs_) / m; my = sum(ys_) / m
-        sxx = sum((x - mx) ** 2 for x in xs_)
-        sxy = sum((x - mx) * (y - my) for x, y in zip(xs_, ys_))
+    for k in range(5, total - 4):
+        head = series[:k]
+        head_med = median_of(head)
+        xs = times[k:]
+        ys = series[k:]
+        m = len(xs)
+        mean_x = sum(xs) / m
+        mean_y = sum(ys) / m
+        sxx = sum((x - mean_x) ** 2 for x in xs)
+        sxy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
         slope = sxy / sxx if sxx > 0 else 0.0
-        inter = my - slope * mx
-        loss = sum(abs(y - pm) for y in pre) + sum(abs(y - (inter + slope * x)) for x, y in zip(xs_, ys_))
-        imp = base - loss
-        if best is None or imp > best[3]:
-            best = (k, pm, slope, imp, inter, ct[k])
+        intercept = mean_y - slope * mean_x
+        loss = sum(abs(y - head_med) for y in head) + sum(
+            abs(y - (intercept + slope * x)) for x, y in zip(xs, ys)
+        )
+        gain = baseline - loss
+        if best is None or gain > best[3]:
+            best = (k, head_med, slope, gain, intercept, times[k])
     return best
 
-def rise_fit_lin(ct, sm_lin):
-    n = len(sm_lin)
+
+def fit_rise_linear(times, series):
+    """Best flat-then-linear-rising fit in linear space, by squared error.
+
+    Returns (sse, split index, pre median, slope, intercept, split time)
+    or None. Used only for its kink time, to cross-check the log fit.
+    """
+    total = len(series)
     best = None
-    for k in range(5, n - 4):
-        pre = sm_lin[:k]; pm = med(pre)
-        xs_ = ct[k:]; ys_ = sm_lin[k:]
-        m = len(xs_)
-        mx = sum(xs_) / m; my = sum(ys_) / m
-        sxx = sum((x - mx) ** 2 for x in xs_)
-        sxy = sum((x - mx) * (y - my) for x, y in zip(xs_, ys_))
+    for k in range(5, total - 4):
+        head = series[:k]
+        head_med = median_of(head)
+        xs = times[k:]
+        ys = series[k:]
+        m = len(xs)
+        mean_x = sum(xs) / m
+        mean_y = sum(ys) / m
+        sxx = sum((x - mean_x) ** 2 for x in xs)
+        sxy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
         slope = sxy / sxx if sxx > 0 else 0.0
-        inter = my - slope * mx
-        sse = sum((y - pm) ** 2 for y in pre) + sum((y - (inter + slope * x)) ** 2 for x, y in zip(xs_, ys_))
+        intercept = mean_y - slope * mean_x
+        sse = sum((y - head_med) ** 2 for y in head) + sum(
+            (y - (intercept + slope * x)) ** 2 for x, y in zip(xs, ys)
+        )
         if best is None or sse < best[0]:
-            best = (sse, k, pm, slope, inter, ct[k])
+            best = (sse, k, head_med, slope, intercept, times[k])
     return best
 
-def welch_t(a, b):
-    if len(a) < 3 or len(b) < 3:
-        return 0.0
-    ma, mb = sum(a) / len(a), sum(b) / len(b)
-    va = sum((x - ma) ** 2 for x in a) / (len(a) - 1)
-    vb = sum((x - mb) ** 2 for x in b) / (len(b) - 1)
-    se = math.sqrt(va / len(a) + vb / len(b))
-    return (mb - ma) / se if se > 0 else 0.0
 
-def confirm(ct, onset):
-    pre = [x for x in ct if x < onset]
-    post = [x for x in ct if x >= onset]
-    if len(pre) < 6 or len(post) < 7:
+def welch_stat(group_a, group_b):
+    """Welch t-statistic for two groups (0 when a group is too small)."""
+    if len(group_a) < 3 or len(group_b) < 3:
+        return 0.0
+    mean_a = sum(group_a) / len(group_a)
+    mean_b = sum(group_b) / len(group_b)
+    var_a = sum((x - mean_a) ** 2 for x in group_a) / (len(group_a) - 1)
+    var_b = sum((x - mean_b) ** 2 for x in group_b) / (len(group_b) - 1)
+    spread = math.sqrt(var_a / len(group_a) + var_b / len(group_b))
+    return (mean_b - mean_a) / spread if spread > 0 else 0.0
+
+
+def onset_confirmed(times, onset):
+    """A change only counts with enough readings around it.
+
+    Needs at least 6 readings spanning 10 days before the onset and at
+    least 7 readings spanning 14 days at or after it.
+    """
+    before = [x for x in times if x < onset]
+    after = [x for x in times if x >= onset]
+    if len(before) < 6 or len(after) < 7:
         return False
-    if pre[-1] - pre[0] < 10 or post[-1] - post[0] < 14:
+    if before[-1] - before[0] < 10 or after[-1] - after[0] < 14:
         return False
     return True
 
-def spike_scan(ct, sm):
-    """Find a bump: sustained elevation (>=1.5x a local pre level) for
-    >=5 readings spanning >=2 days, followed by a recovery that stays close
-    to the pre level through the end of the series. The pre level is the low
-    quartile of the preceding window, and that window must not trend upward
-    (a rise is not a spike). Returns (onset, pre_level_log) or None."""
-    n = len(sm)
-    LOG15 = math.log10(1.5)
-    for i in range(10, n - 8):
-        lo = max(0, i - 15)
-        pre_win = sm[lo:i]
-        if len(pre_win) < 8:
+
+def scan_spike(times, series):
+    """Find a bump that recovers: sustained elevation, then a return.
+
+    A spike is a run of at least 5 readings spanning at least 2 days, each
+    at least 1.5x a local pre level (the low quartile of the preceding 15
+    readings), followed by a recovery whose median sits within 55% of the
+    way back to that pre level, with the tail of the series staying low.
+    The pre window must not trend upward (a rise is not a spike).
+    Returns (onset, pre level in log space) or None.
+    """
+    total = len(series)
+    log_15 = math.log10(1.5)
+    for i in range(10, total - 8):
+        start = max(0, i - 15)
+        window = series[start:i]
+        if len(window) < 8:
             continue
-        srt = sorted(pre_win)
-        local_pre = srt[int(0.25 * (len(srt) - 1))]
-        # trend guard: the pre window must not climb (fit a line, log space)
-        m = len(pre_win)
-        tt = ct[lo:i]
-        mx = sum(tt) / m; my = sum(pre_win) / m
-        sxx = sum((x - mx) ** 2 for x in tt)
-        sxy = sum((x - mx) * (y - my) for x, y in zip(tt, pre_win))
+        ordered = sorted(window)
+        local_pre = ordered[int(0.25 * (len(ordered) - 1))]
+        # trend guard: the pre window must not climb (line fit, log space)
+        m = len(window)
+        tt = times[start:i]
+        mean_t = sum(tt) / m
+        mean_y = sum(window) / m
+        sxx = sum((x - mean_t) ** 2 for x in tt)
+        sxy = sum((x - mean_t) * (y - mean_y) for x, y in zip(tt, window))
         slope = sxy / sxx if sxx > 0 else 0.0
         if slope * (tt[-1] - tt[0]) > math.log10(1.3):
             continue
-        if sm[i] <= local_pre + LOG15:
+        if series[i] <= local_pre + log_15:
             continue
         j = i
         last_above = i
         gap = 0
-        peak = sm[i]
-        while j < n:
-            if sm[j] > local_pre + LOG15:
+        peak = series[i]
+        while j < total:
+            if series[j] > local_pre + log_15:
                 last_above = j
-                peak = max(peak, sm[j])
+                peak = max(peak, series[j])
                 gap = 0
             else:
                 gap += 1
                 if gap > 1:
                     break
             j += 1
-        cnt = last_above - i + 1
-        span = ct[last_above] - ct[i]
-        if cnt < 5 or span < 2.0:
+        count = last_above - i + 1
+        span = times[last_above] - times[i]
+        if count < 5 or span < 2.0:
             continue
-        after = sm[last_above + 1:last_above + 13]
+        after = series[last_above + 1:last_above + 13]
         if len(after) < 5:
             continue
-        rec = med(after)
+        rec = median_of(after)
         if peak - local_pre < 1e-9:
             continue
         frac = (rec - local_pre) / (peak - local_pre)
         if frac > 0.55:
             continue
-        last8 = sm[-8:]
-        if med(last8) > local_pre + 0.6 * (peak - local_pre):
+        tail8 = series[-8:]
+        if median_of(tail8) > local_pre + 0.6 * (peak - local_pre):
             continue
-        onset = (ct[i - 1] + ct[i]) / 2 if i > 0 else ct[0]
+        onset = (times[i - 1] + times[i]) / 2 if i > 0 else times[0]
         return (onset, local_pre)
     return None
 
-def spike_fallback(ct, sm):
-    """Strict fallback spike scan on a lightly smoothed series (3-reading
-    median). Only fires on a short (<=12 day), flat-topped bump that recovers
-    to the operating band. Used when the main scan finds nothing."""
-    n = len(sm)
-    LE = math.log10(1.3)
-    for i in range(10, n - 8):
-        lo = max(0, i - 15)
-        pre_win = sm[lo:i]
-        if len(pre_win) < 8:
+
+def scan_spike_fallback(times, series):
+    """Strict fallback spike scan on a lightly smoothed series.
+
+    Only fires on a short (at most 12 days), flat-topped bump that recovers
+    to the operating band. Runs on a 3-reading median, for spikes a wide
+    median would hide. Returns (onset, pre level in log space) or None.
+    """
+    total = len(series)
+    entry = math.log10(1.3)
+    for i in range(10, total - 8):
+        start = max(0, i - 15)
+        window = series[start:i]
+        if len(window) < 8:
             continue
-        srt = sorted(pre_win)
-        lp = srt[int(0.25 * (len(srt) - 1))]
-        m = len(pre_win)
-        tt = ct[lo:i]
-        mx = sum(tt) / m; my = sum(pre_win) / m
-        sxx = sum((x - mx) ** 2 for x in tt)
-        sxy = sum((x - mx) * (y - my) for x, y in zip(tt, pre_win))
+        ordered = sorted(window)
+        base = ordered[int(0.25 * (len(ordered) - 1))]
+        m = len(window)
+        tt = times[start:i]
+        mean_t = sum(tt) / m
+        mean_y = sum(window) / m
+        sxx = sum((x - mean_t) ** 2 for x in tt)
+        sxy = sum((x - mean_t) * (y - mean_y) for x, y in zip(tt, window))
         slope = sxy / sxx if sxx > 0 else 0.0
         if slope * (tt[-1] - tt[0]) > math.log10(1.3):
             continue
-        if sm[i] <= lp + LE:
+        if series[i] <= base + entry:
             continue
         j = i
         last_above = i
         gap = 0
-        peak = sm[i]
-        while j < n:
-            if sm[j] > lp + LE:
+        peak = series[i]
+        while j < total:
+            if series[j] > base + entry:
                 last_above = j
-                peak = max(peak, sm[j])
+                peak = max(peak, series[j])
                 gap = 0
             else:
                 gap += 1
                 if gap > 1:
                     break
             j += 1
-        cnt = last_above - i + 1
-        span = ct[last_above] - ct[i]
-        if cnt < 3 or span < 1.5 or span > 12.0:
+        count = last_above - i + 1
+        span = times[last_above] - times[i]
+        if count < 3 or span < 1.5 or span > 12.0:
             continue
-        rt = ct[i:last_above + 1]
-        rs = sm[i:last_above + 1]
-        mm = len(rt)
+        run_t = times[i:last_above + 1]
+        run_s = series[i:last_above + 1]
+        mm = len(run_t)
         if mm >= 4:
-            mx2 = sum(rt) / mm; my2 = sum(rs) / mm
-            sxx2 = sum((x - mx2) ** 2 for x in rt)
-            sxy2 = sum((x - mx2) * (y - my2) for x, y in zip(rt, rs))
-            sl2 = sxy2 / sxx2 if sxx2 > 0 else 0.0
-            if abs(sl2 * (rt[-1] - rt[0])) > 0.06:
+            mean_rt = sum(run_t) / mm
+            mean_rs = sum(run_s) / mm
+            sxx2 = sum((x - mean_rt) ** 2 for x in run_t)
+            sxy2 = sum((x - mean_rt) * (y - mean_rs) for x, y in zip(run_t, run_s))
+            slope2 = sxy2 / sxx2 if sxx2 > 0 else 0.0
+            if abs(slope2 * (run_t[-1] - run_t[0])) > 0.06:
                 continue
-        after = sm[last_above + 1:last_above + 8]
+        after = series[last_above + 1:last_above + 8]
         if len(after) < 5:
             continue
-        rec = med(after)
-        if rec > lp + math.log10(1.35):
+        rec = median_of(after)
+        if rec > base + math.log10(1.35):
             continue
         if peak < rec + math.log10(1.5):
             continue
-        if not (peak >= lp + math.log10(1.5) or
-                (peak >= rec + math.log10(1.8) and peak >= lp + math.log10(1.4))):
+        if not (
+            peak >= base + math.log10(1.5)
+            or (peak >= rec + math.log10(1.8) and peak >= base + math.log10(1.4))
+        ):
             continue
         k = i
-        while k > 0 and i - k < 3 and sm[k - 1] > lp + math.log10(1.2):
+        while k > 0 and i - k < 3 and series[k - 1] > base + math.log10(1.2):
             k -= 1
-        onset = (ct[k - 1] + ct[k]) / 2 if k > 0 else ct[0]
-        return (onset, lp)
+        onset = (times[k - 1] + times[k]) / 2 if k > 0 else times[0]
+        return (onset, base)
     return None
 
-def level_recurs(ct, sm, t_step, level_log, tol=0.10, before=True):
-    """Does a sustained stretch (>=6 readings spanning >=5d) at ~level_log exist
-    before (or after) t_step?"""
-    vals = [(t, s) for t, s in zip(ct, sm) if (t < t_step if before else t >= t_step)]
-    if len(vals) < 6:
+
+def level_repeats(times, series, t_step, level_log, tol=0.10, before=True):
+    """Does a sustained stretch at ~level_log exist before (or after) t_step?
+
+    A stretch counts when at least 6 readings spanning at least 5 days sit
+    within tol of the level. Used to reject steps that merely revisit an
+    operating level the series already used.
+    """
+    pairs = [
+        (t, s)
+        for t, s in zip(times, series)
+        if (t < t_step if before else t >= t_step)
+    ]
+    if len(pairs) < 6:
         return False
-    lo_l = level_log + math.log10(1 - tol)
-    hi_l = level_log + math.log10(1 + tol)
+    low_edge = level_log + math.log10(1 - tol)
+    high_edge = level_log + math.log10(1 + tol)
     run = 0
-    run_t0 = None
-    for idx, (t, s) in enumerate(vals):
-        if lo_l <= s <= hi_l:
+    run_start = None
+    for t, s in pairs:
+        if low_edge <= s <= high_edge:
             if run == 0:
-                run_t0 = t
+                run_start = t
             run += 1
-            if run >= 6 and t - run_t0 >= 5:
+            if run >= 6 and t - run_start >= 5:
                 return True
         else:
             run = 0
     return False
 
-def classify(t, v):
-    n = len(t)
-    active = floor_split(v)
-    gl = glitch_mask(v, active)
-    ai = [i for i in range(n) if active[i]]
-    na = len(ai)
-    if na == 0:
-        return 'insufficient_data', None
-    span = t[ai[-1]] - t[ai[0]]
-    if na < 15 or span < 14:
-        return 'insufficient_data', None
-    ci = [i for i in ai if not gl[i]]
-    if len(ci) < 15:
-        return 'insufficient_data', None
-    ct = [t[i] for i in ci]
-    cv = [v[i] for i in ci]
-    xs = [math.log10(x) for x in cv]
-    sm = rolling_median(xs, 7)
+
+def classify_series(times, values):
+    """Label one series and estimate the onset of its baseline change."""
+    total = len(times)
+    active = split_floor(values)
+    bad = mark_glitches(values, active)
+    live = [i for i in range(total) if active[i]]
+    n_live = len(live)
+    if n_live == 0:
+        return "insufficient_data", None
+    span = times[live[-1]] - times[live[0]]
+    if n_live < 15 or span < 14:
+        return "insufficient_data", None
+    clean = [i for i in live if not bad[i]]
+    if len(clean) < 15:
+        return "insufficient_data", None
+    ct = [times[i] for i in clean]
+    cv = [values[i] for i in clean]
+    logs = [math.log10(x) for x in cv]
+    sm = smooth_median(logs, 7)
     sm_lin = [10 ** s for s in sm]
-    # --- spike scan first
-    sp = spike_scan(ct, sm)
-    if sp is None:
-        sm3 = rolling_median(xs, 3)
-        sp = spike_fallback(ct, sm3)
-    if sp is not None:
-        onset, _ = sp
-        if confirm(ct, onset):
-            return 'spike_recovery', onset
-    # --- step / rise
-    fct, fsm = decimate(ct, sm)
-    _, fsm_lin = decimate(ct, sm_lin)
-    sk = step_fit(fct, fsm)
-    if sk is None:
-        return check_tail(t, v, active, gl)
-    k, pre_m, post_m, imp = sk
-    tk = fct[k]
+    # --- spike scan first: a recovering bump beats a step or a rise.
+    spike = scan_spike(ct, sm)
+    if spike is None:
+        sm3 = smooth_median(logs, 3)
+        spike = scan_spike_fallback(ct, sm3)
+    if spike is not None:
+        onset, _ = spike
+        if onset_confirmed(ct, onset):
+            return "spike_recovery", onset
+    # --- step versus rise on the thinned, log-smoothed series.
+    thin_t, thin_s = thin_series(ct, sm)
+    _, thin_lin = thin_series(ct, sm_lin)
+    step = fit_step(thin_t, thin_s)
+    if step is None:
+        return tail_check(times, values, active, bad)
+    k, pre_med, post_med, gain = step
+    tk = thin_t[k]
     pre_raw = [math.log10(cv[i]) for i in range(len(cv)) if ct[i] < tk]
     post_raw = [math.log10(cv[i]) for i in range(len(cv)) if ct[i] >= tk]
-    tstat = welch_t(pre_raw, post_raw)
-    ratio = 10 ** (post_m - pre_m)
-    # sm15 confirmation: the level shift must persist at a 15-reading scale
-    sm15 = rolling_median(xs, 15)
-    fct15, fsm15 = decimate(ct, sm15)
-    sk15 = step_fit(fct15, fsm15)
+    t_stat = welch_stat(pre_raw, post_raw)
+    ratio = 10 ** (post_med - pre_med)
+    # The shift must also show up at a 15-reading scale, near the same time.
+    sm15 = smooth_median(logs, 15)
+    thin_t15, thin_s15 = thin_series(ct, sm15)
+    step15 = fit_step(thin_t15, thin_s15)
     ratio15 = 1.0
     t15 = None
-    if sk15 is not None:
-        ratio15 = 10 ** (sk15[2] - sk15[1])
-        t15 = fct15[sk15[0]]
-    sm15_ok = (sk15 is not None and ratio15 >= 1.12 and t15 is not None and abs(t15 - tk) <= 10)
-    # recurrence: post level must not be a recurring operating level
-    recurs = level_recurs(ct, sm, tk, post_m, before=True) or level_recurs(ct, sm, tk, pre_m, before=False)
-    changed = ((ratio >= 1.15 and abs(tstat) > 4) or ratio >= 1.35) and sm15_ok and not recurs
+    if step15 is not None:
+        ratio15 = 10 ** (step15[2] - step15[1])
+        t15 = thin_t15[step15[0]]
+    sm15_ok = (
+        step15 is not None
+        and ratio15 >= 1.12
+        and t15 is not None
+        and abs(t15 - tk) <= 10
+    )
+    # The post level must not be a recurring operating level, nor the pre
+    # level one that returns after the step.
+    recurs = level_repeats(ct, sm, tk, post_med, before=True) or level_repeats(
+        ct, sm, tk, pre_med, before=False
+    )
+    changed = (
+        ((ratio >= 1.15 and abs(t_stat) > 4) or ratio >= 1.35)
+        and sm15_ok
+        and not recurs
+    )
     if not changed:
-        return check_tail(t, v, active, gl)
-    # rise? the flat+linear rise model must beat the two-level step model by a
-    # clear margin per reading, and its end level must sit far above its pre level.
-    rk = rise_fit(fct, fsm)
-    rk_lin = rise_fit_lin(fct, fsm_lin)
+        return tail_check(times, values, active, bad)
+    # Rise? The flat-plus-linear model must beat the two-level step by a
+    # clear margin per reading, with a positive slope and an end level far
+    # above the pre level.
+    rise = fit_rise_log(thin_t, thin_s)
+    rise_lin = fit_rise_linear(thin_t, thin_lin)
     is_rise = False
-    if rk is not None:
-        _, _, slope, _, _, tk_r = rk
-        end_level = rk[1] + slope * (fct[-1] - tk_r)
-        rise_end_ratio = 10 ** (end_level - rk[1])
-        margin = (rk[3] - imp) / max(1, len(fsm))
-        is_rise = slope > 0 and rise_end_ratio >= 1.25 and margin >= 0.010
+    if rise is not None:
+        _, _, slope, _, _, tk_r = rise
+        end_level = rise[1] + slope * (thin_t[-1] - tk_r)
+        end_ratio = 10 ** (end_level - rise[1])
+        margin = (rise[3] - gain) / max(1, len(thin_s))
+        is_rise = slope > 0 and end_ratio >= 1.25 and margin >= 0.010
     if is_rise:
-        onset = rise_onset(ct, sm, rk, rk_lin)
+        onset = rise_onset_estimate(ct, sm, rise, rise_lin)
         if onset is None:
-            onset = midpoint_onset(ct, k, fct)
-        if confirm(ct, onset):
-            return 'sustained_rise', onset
-        return check_tail(t, v, active, gl)
-    onset = midpoint_onset(ct, k, fct)
-    if confirm(ct, onset):
-        return 'step_stable', onset
-    return check_tail(t, v, active, gl)
+            onset = split_midpoint(ct, k, thin_t)
+        if onset_confirmed(ct, onset):
+            return "sustained_rise", onset
+        return tail_check(times, values, active, bad)
+    onset = split_midpoint(ct, k, thin_t)
+    if onset_confirmed(ct, onset):
+        return "step_stable", onset
+    return tail_check(times, values, active, bad)
 
-def midpoint_onset(ct, k, fct):
-    tk = fct[k]
-    p = bisect.bisect_left(ct, tk)
-    if p <= 0:
-        return ct[0]
-    if p >= len(ct):
-        return ct[-1]
-    return (ct[p - 1] + ct[p]) / 2
 
-def rise_onset(ct, sm, rk, rk_lin=None):
-    """Median of the log kink, the linear kink, and the threshold crossing when
-    the crossing falls between the two kinks."""
+def split_midpoint(times, k, fit_times):
+    """Onset for a step: midpoint of the readings bracketing the split."""
+    tk = fit_times[k]
+    pos = bisect.bisect_left(times, tk)
+    if pos <= 0:
+        return times[0]
+    if pos >= len(times):
+        return times[-1]
+    return (times[pos - 1] + times[pos]) / 2
+
+
+def rise_onset_estimate(times, series, rise_log, rise_linear=None):
+    """Rise onset: median of the log kink, the linear kink, and the
+    threshold crossing when it falls strictly between the two kinks."""
     cands = []
-    if rk is not None:
-        cands.append(rk[5])
-    if rk_lin is not None:
-        cands.append(rk_lin[5])
-    if rk is not None:
-        lo_k = min(cands)
-        hi_k = max(cands)
-        k_pre = bisect.bisect_left(ct, lo_k)
-        pre_vals = sm[:k_pre]
-        if len(pre_vals) >= 8:
-            srt = sorted(pre_vals)
-            l_hi = srt[int(0.95 * (len(srt) - 1))]
-            thr = l_hi + 0.02
-            for j in range(k_pre, len(sm)):
-                if sm[j] > thr:
-                    nxt = sm[j:j + 4]
-                    if all(x > l_hi for x in nxt) or j >= len(sm) - 3:
+    if rise_log is not None:
+        cands.append(rise_log[5])
+    if rise_linear is not None:
+        cands.append(rise_linear[5])
+    if rise_log is not None:
+        low_k = min(cands)
+        high_k = max(cands)
+        cut = bisect.bisect_left(times, low_k)
+        head_vals = series[:cut]
+        if len(head_vals) >= 8:
+            ordered = sorted(head_vals)
+            hi_level = ordered[int(0.95 * (len(ordered) - 1))]
+            threshold = hi_level + 0.02
+            for j in range(cut, len(series)):
+                if series[j] > threshold:
+                    following = series[j:j + 4]
+                    if all(x > hi_level for x in following) or j >= len(series) - 3:
                         if j > 0:
-                            cand = (ct[j - 1] + ct[j]) / 2
-                            if lo_k < cand < hi_k:
+                            cand = (times[j - 1] + times[j]) / 2
+                            if low_k < cand < high_k:
                                 cands.append(cand)
                         break
     if not cands:
@@ -425,50 +521,58 @@ def rise_onset(ct, sm, rk, rk_lin=None):
         return cands[m // 2]
     return (cands[m // 2 - 1] + cands[m // 2]) / 2
 
-def check_tail(t, v, active, gl):
-    ai = [i for i in range(len(t)) if active[i]]
-    if len(ai) < 15:
-        return 'insufficient_data', None
-    ci = [i for i in ai if not gl[i]]
-    ct = [t[i] for i in ci]
-    cv = [v[i] for i in ci]
-    xs = [math.log10(x) for x in cv]
-    sm = rolling_median(xs, 7)
-    n = len(sm)
-    if n < 8:
-        return 'no_change', None
-    base = med(sm[:max(5, n // 2)])
+
+def tail_check(times, values, active, glitches):
+    """Rule C: a clear upward departure only at the very end.
+
+    When the last 2-5 smoothed readings sit clearly above the earlier
+    level and the departure is too recent to confirm, the answer is
+    insufficient_data. A decaying transient, or a return to an earlier
+    level the series already used, is not a departure.
+    """
+    live = [i for i in range(len(times)) if active[i]]
+    if len(live) < 15:
+        return "insufficient_data", None
+    clean = [i for i in live if not glitches[i]]
+    ct = [times[i] for i in clean]
+    cv = [values[i] for i in clean]
+    logs = [math.log10(x) for x in cv]
+    sm = smooth_median(logs, 7)
+    total = len(sm)
+    if total < 8:
+        return "no_change", None
+    base = median_of(sm[:max(5, total // 2)])
     tail = 0
-    for j in range(n - 1, -1, -1):
+    for j in range(total - 1, -1, -1):
         if sm[j] > base + math.log10(1.2):
             tail += 1
         else:
             break
     if tail < 2 or tail > 5:
-        return 'no_change', None
-    first_tail = n - tail
-    at = [t[i] for i in ai]
-    p = bisect.bisect_left(at, ct[first_tail])
-    if p <= 0 or p >= len(at):
-        return 'no_change', None
-    t_first_tail = at[p]
-    t_last_pre = at[p - 1]
-    t_last = at[-1]
-    if t_last - (t_last_pre + t_first_tail) / 2 >= 7:
-        return 'no_change', None
+        return "no_change", None
+    first_tail = total - tail
+    all_active = [times[i] for i in live]
+    pos = bisect.bisect_left(all_active, ct[first_tail])
+    if pos <= 0 or pos >= len(all_active):
+        return "no_change", None
+    t_first = all_active[pos]
+    t_prev = all_active[pos - 1]
+    t_last = all_active[-1]
+    if t_last - (t_prev + t_first) / 2 >= 7:
+        return "no_change", None
     tail_vals = cv[first_tail:]
     if len(tail_vals) >= 3 and tail_vals[-1] < tail_vals[0] * 0.85:
-        return 'no_change', None
-    tail_level = med(tail_vals)
+        return "no_change", None
+    tail_level = median_of(tail_vals)
     for j in range(0, max(0, first_tail - 6)):
         window = cv[j:j + 6]
-        if len(window) >= 6 and med(window) > tail_level * 0.8 and med(window) < tail_level * 1.25:
-            return 'no_change', None
-    return 'insufficient_data', None
-
-
-LABELS = ("sustained_rise", "step_stable", "spike_recovery", "no_change",
-          "insufficient_data")
+        if (
+            len(window) >= 6
+            and median_of(window) > tail_level * 0.8
+            and median_of(window) < tail_level * 1.25
+        ):
+            return "no_change", None
+    return "insufficient_data", None
 
 
 def solve_one(payload):
@@ -478,7 +582,7 @@ def solve_one(payload):
     if len(ts) != len(vs) or len(ts) == 0:
         return {"label": "insufficient_data", "onset_time": None}
     try:
-        label, onset = classify(list(ts), list(vs))
+        label, onset = classify_series(list(ts), list(vs))
     except Exception:
         return {"label": "insufficient_data", "onset_time": None}
     if label not in LABELS:
